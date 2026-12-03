@@ -61,8 +61,9 @@ THIN_GREY = Side(style="thin", color="BFBFBF")
 BORDER_ALL = Border(left=THIN_GREY, right=THIN_GREY, top=THIN_GREY, bottom=THIN_GREY)
 
 COLUMN_WIDTHS = {
-    "A": 14.6, "B": 15.1, "C": 31.6, "D": 11.9,
-    "E": 37.0, "F": 35.2, "G": 8.0, "H": 71.4, "I": 14.0,
+    "A": 14.6, "B": 15.1, "C": 28.0, "D": 11.9,
+    "E": 37.0, "F": 30.0, "G": 12.0, "H": 12.0,
+    "I": 70.0,
 }
 
 
@@ -204,8 +205,35 @@ YELLOW_FILL = PatternFill("solid", start_color="FFFF99", end_color="FFFF99")
 
 
 def normalize_product_name(name):
-    name = unicodedata.normalize("NFKC", strip_maker_code(name))
+    name = unicodedata.normalize("NFKC", str(name)).strip()
+    name = strip_maker_code(name)
+    name = re.sub(r"\(ID[:：]\d+\)", "", name)
     return re.sub(r"\s+", "", name)
+
+
+STATUS_BLOCK_RE = re.compile(r"【(採用|不採用|検討中)】")
+MARK_BY_STATUS = {"採用": "○", "不採用": "×", "検討中": "△"}
+
+
+def judge_by_status_blocks(body, products):
+    """パネルのルール形式「【採用】[コード] 商品名（ID:123）｜…｜感想」から商品ごとに判定する。
+    該当ブロックが無い／どの商品とも一致しないときは None"""
+    segs = STATUS_BLOCK_RE.split(body.replace("\r\n", "\n"))
+    if len(segs) < 3:
+        return None
+    marks = [None] * len(products)
+    matched = False
+    for i in range(1, len(segs) - 1, 2):
+        head = re.split(r"[｜|\n]", segs[i + 1].strip(), maxsplit=1)[0]
+        bname = normalize_product_name(head)
+        for k, prod in enumerate(products):
+            pn = normalize_product_name(prod)
+            if bname and pn and (bname == pn or bname in pn or pn in bname):
+                matched = True
+                marks[k] = MARK_BY_STATUS[segs[i]]
+    if not matched:
+        return None
+    return [(m or "", m is None) for m in marks]
 
 
 def mark_from_text(text):
@@ -229,6 +257,10 @@ def judge_marks(text, adopt_raw, products):
     if (not body and not adopt_ok) or body == "未回収":
         return [("", False)] * n
 
+    by_status = judge_by_status_blocks(body, products)
+    if by_status is not None:
+        return by_status
+
     parts = re.split(r"【([^】]+)】", body.replace("\r\n", "\n"))
     if len(parts) >= 3:
         marks = [None] * n
@@ -249,6 +281,197 @@ def judge_marks(text, adopt_raw, products):
     if len(kinds) == 1:
         return [(kinds[0], False)] * n
     return [("", True)] * n
+
+
+# ---------------- パネルの記録形式（【採用】【不採用】【検討中】【未回収】）の読み取り ----------------
+STRUCT_LINE_RE = re.compile(r"^\s*(?:\d{1,2}:\d{2}\s+\d{4}/\d{1,2}/\d{1,2}\s+)?【(採用|不採用|検討中|未回収)】(.*)$")
+FIELD_RE = re.compile(r"^(良かった点|合わなかった点|発注|再提案|状況|試食時期)[：:]\s*(.*)$")
+STATUS_OF_MARK = {"○": "採用", "×": "不採用", "△": "検討中"}
+MARK_OF_STATUS = {"採用": "○", "不採用": "×", "検討中": "△", "未回収": ""}
+
+
+def mask_private(text):
+    """メーカーに見せない情報（日程調整の通知・メールアドレス・電話番号）を除く"""
+    t = re.sub(r"予約タイトル.*?調整用URL[^\n]*(?:\n\s*https?://\S+)?", "", str(text), flags=re.S)
+    t = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "（連絡先省略）", t)
+    t = re.sub(r"0\d{1,4}[-ー−]\d{1,4}[-ー−]\d{3,4}", "（連絡先省略）", t)
+    return mask_names(t).strip()
+
+
+# 担当者（なごみや側）の苗字。行の終わりに付いた署名のような名前を消す
+STAFF_NAMES = "太田|福岡|小泉|髙木|高木|石崎|中村|渡邊|渡辺|渡部"
+STAFF_TAIL_RE = re.compile(r"[ \t　、,]+(?:" + STAFF_NAMES + r")(?:[ \t　]*(?:さん|様))?[ \t　]*$", re.M)
+HONORIFIC_RE = re.compile(r"([一-龥々ァ-ヶ]{2,4})(様|さん|氏)")
+HONORIFIC_SKIP = ("担当", "客", "皆", "貴", "各", "先", "店長", "社長", "オーナー", "代表", "ご")
+# 「焼き芋屋さん」「業者さん」のように、職業・店・部署などにさんが付いたものは名前ではない
+HONORIFIC_SKIP_END = ("屋", "店", "社", "者", "員", "長", "園", "場", "人", "家", "業", "舗", "課", "部", "院", "局", "所", "庁")
+
+
+def mask_names(text):
+    """個人名を除く：行末の担当者名（例「…了承済　太田」）と、「○○様／さん／氏」の名前"""
+    t = STAFF_TAIL_RE.sub("", text)
+
+    def repl(m):
+        return m.group(0) if (any(k in m.group(1) for k in HONORIFIC_SKIP) or m.group(1).endswith(HONORIFIC_SKIP_END)) else "（氏名省略）"
+    return HONORIFIC_RE.sub(repl, t)
+
+
+def parse_structured(text):
+    """パネルで作った文章から、商品ごとの行と、注文全体の未回収の行を取り出す"""
+    items, order_level = [], None
+    for line in str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        m = STRUCT_LINE_RE.match(line)
+        if not m:
+            continue
+        status = m.group(1)
+        parts = [x.strip() for x in re.split(r"[｜|]", m.group(2))]
+        head, fields, comments = (parts[0] if parts else ""), {}, []
+        for x in parts[1:]:
+            mm = FIELD_RE.match(x)
+            if mm:
+                fields[mm.group(1)] = mm.group(2).strip()
+            elif x:
+                comments.append(x)
+        hm = FIELD_RE.match(head)
+        if hm:  # 「【未回収】状況：電話に出ない」= 注文全体の未回収
+            fields[hm.group(1)] = hm.group(2).strip()
+            order_level = {"status": status, "fields": fields, "comment": "｜".join(comments)}
+        else:
+            items.append({"status": status, "product": head, "fields": fields, "comment": "｜".join(comments)})
+    return items, order_level
+
+
+def build_eval(status, fields, comment, structured=True, unknown=False):
+    reasons = ""
+    if status == "採用" and fields.get("良かった点"):
+        reasons = "良かった点：" + fields["良かった点"].replace(",", "、")
+    elif status == "不採用" and fields.get("合わなかった点"):
+        reasons = "合わなかった点：" + fields["合わなかった点"].replace(",", "、")
+    outlook = []
+    if status == "採用" and fields.get("発注"):
+        outlook.append("発注：" + fields["発注"])
+    if status == "不採用" and fields.get("再提案"):
+        outlook.append("再提案：" + fields["再提案"])
+    if status in ("検討中", "未回収") and fields.get("状況"):
+        outlook.append("状況：" + fields["状況"])
+    if fields.get("試食時期"):
+        outlook.append("試食時期：" + fields["試食時期"])
+    comment = mask_private(comment)
+    # 理由・発注見込み・状況・コメントは1つの「コメント」欄にまとめて出す（記録がまだ少ないため）
+    combined = "\n".join(x for x in [reasons, "　".join(outlook), comment] if x)
+    return {"status": status, "mark": MARK_OF_STATUS.get(status, ""), "unknown": unknown,
+            "reasons": reasons, "outlook": "\n".join(outlook),
+            "comment": combined, "structured": structured}
+
+
+def judge_order_rows(text, adopt_raw, products):
+    """1つの受注について、商品ごとの評価（状態・理由・発注見込み・コメントなど）のリストを返す。
+    パネルの記録形式があれば【状態】の行を商品名で突き合わせて使う。
+    なければ従来の文章から ○×△ を推定する（担当者が確認する前提）"""
+    n = len(products)
+    items, order_level = parse_structured(text)
+    if items or order_level:
+        rows, matched = [None] * n, False
+        for it in items:
+            bname = normalize_product_name(it["product"])
+            for k, prod in enumerate(products):
+                pn = normalize_product_name(prod)
+                if bname and pn and (bname == pn or bname in pn or pn in bname):
+                    rows[k] = build_eval(it["status"], it["fields"], it["comment"])
+                    matched = True
+        if matched or order_level:
+            out = []
+            for r_ in rows:
+                if r_ is not None:
+                    out.append(r_)
+                elif order_level:
+                    out.append(build_eval("未回収", order_level["fields"], order_level["comment"]))
+                else:
+                    out.append(build_eval("", {}, "", unknown=True))
+            return out
+        # パネル形式の行はあるのにどの商品とも一致しない（商品名の食い違いなど）→ 要確認にして本文を見せる
+        raw = mask_private(clean_result_text(text))
+        return [build_eval("", {}, raw, structured=False, unknown=True) for _ in products]
+    # 従来の書き方
+    body = clean_result_text(text)
+    marks = judge_marks(text, adopt_raw, products)
+    legacy_text = "" if body == "未回収" else mask_private(body)
+    out = []
+    for m_, u_ in marks:
+        if u_:
+            out.append(build_eval("", {}, legacy_text, structured=False, unknown=True))
+        elif m_:
+            out.append(build_eval(STATUS_OF_MARK[m_], {}, legacy_text, structured=False))
+        else:
+            out.append(build_eval("未回収", {}, "", structured=False))
+    return out
+
+
+BIZ_PIE_COLORS = ["#4472C4", "#ED7D31", "#A5A5A5", "#FFC000", "#5B9BD5", "#70AD47", "#BFBFBF"]
+CJK_FONT_HINTS = ("notosanscjk", "notosansjp", "ipag", "ipaex", "meiryo", "msgothic", "yugoth", "hiragino", "takao")
+
+
+def make_biz_pie_png(biz_list, width=640, height=230):
+    """業態別の提供社数を円グラフのPNG画像（バイト列）にする。日本語フォントやmatplotlibが無いときは None"""
+    try:
+        import io
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib import font_manager as fm
+        path = next((f for f in fm.findSystemFonts()
+                     if any(h in os.path.basename(f).lower() for h in CJK_FONT_HINTS)), None)
+        if not path:
+            return None
+        fp = fm.FontProperties(fname=path)
+        items = [(b, st_["提供"], st_["転換"]) for b, st_ in biz_list]
+        if len(items) > 6:  # 多いときは上位6つ＋「上記以外」
+            rest = items[6:]
+            items = items[:6] + [("上記以外", sum(x[1] for x in rest), sum(x[2] for x in rest))]
+        total = sum(x[1] for x in items) or 1
+        fig = plt.figure(figsize=(width / 100, height / 100), dpi=100)
+        ax = fig.add_axes([0.02, 0.04, 0.36, 0.78])
+        wedges, _ = ax.pie([x[1] for x in items], colors=BIZ_PIE_COLORS[:len(items)], startangle=90,
+                           counterclock=False, wedgeprops={"edgecolor": "white", "linewidth": 1})
+        labels = [f"{b}　{n}社（{n / total * 100:.0f}%）／注文{c}社" for b, n, c in items]
+        fig.legend(wedges, labels, loc="center left", bbox_to_anchor=(0.40, 0.45), prop=fp.copy(),
+                   frameon=False, fontsize=9, labelspacing=0.7)
+        for t in fig.legends[0].get_texts():
+            t.set_fontproperties(fp)
+            t.set_fontsize(9)
+        fig.text(0.02, 0.92, "業態別　提供社数（注文社数）", fontproperties=fp, fontsize=10, fontweight="bold")
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=100, facecolor="white")
+        plt.close(fig)
+        return buf.getvalue()
+    except Exception:
+        return None
+
+
+def est_lines(text, width):
+    """セルに折り返して表示したときのおおよその行数（全角は幅2として数える）"""
+    n = 0
+    for line in str(text or "").split("\n"):
+        w = sum(2 if ord(ch) > 255 else 1 for ch in line)
+        n += max(1, -(-w // max(int(width) - 1, 1)))
+    return n
+
+
+def rate_text(n_ok, n_ng):
+    d = n_ok + n_ng
+    if d == 0:
+        return "—"
+    t = f"{n_ok / d * 100:.0f}%（{n_ok}/{d}）"
+    return t + " 参考値" if d < 5 else t
+
+
+STATUS_STYLE = {
+    "採用": ("○ 採用", "DDEBF7", "1F4E79"),
+    "不採用": ("× 不採用", "FCE4E4", "9C0006"),
+    "検討中": ("△ 検討中", "FFF2CC", "7F6000"),
+    "未回収": ("－ 未回収", None, "999999"),
+}
+ORANGE_FILL = PatternFill("solid", start_color="FFD9B3", end_color="FFD9B3")
 
 
 def main():
@@ -348,18 +571,16 @@ def main():
 
     df["_product"] = df[o_product].astype(str).str.strip()
 
-    # 商品ごとの評価マーク（受注番号ごとに評価文を見て、商品行ごとに ○×△ を決める）
+    # 商品ごとの評価（受注番号ごとに評価文を読み、商品行ごとに 状態・理由・見込み・コメントを決める）
     df = df.reset_index(drop=True)
-    df["_mark"] = ""
-    df["_mark_unknown"] = False
+    ev = {}
     for _, idx in df.groupby(o_orderno, sort=False).groups.items():
         rows = df.loc[list(idx)]
         first_row = rows.iloc[0]
         text_ = str(first_row[o_result]) if o_result else ""
         adopt_ = str(first_row[o_adopt]).strip() if o_adopt else ""
-        for (m_, u_), i_ in zip(judge_marks(text_, adopt_, list(rows[o_product])), list(idx)):
-            df.at[i_, "_mark"] = m_
-            df.at[i_, "_mark_unknown"] = u_
+        for e_, i_ in zip(judge_order_rows(text_, adopt_, list(rows[o_product])), list(idx)):
+            ev[i_] = e_
     df["_pair"] = list(zip(df["_company"], df["_product"]))
     provided_companies = sorted(set(df["_company"]))
     n_companies = len(provided_companies)
@@ -393,11 +614,10 @@ def main():
     df_sorted = df.sort_values(["_company", "_date_parsed"])
 
     groups = []
-    for (company, date_val), g in df_sorted.groupby(["_company", o_date], sort=False):
+    for (company, date_val, _ono), g in df_sorted.groupby(["_company", o_date, o_orderno], sort=False):
         groups.append((company, date_val, g))
     groups.sort(key=lambda x: (parse_date(x[1]) or datetime.max, x[0]))
 
-    # ---------------- 業態別集計（同じシートの下に表示する） ----------------
     company_type = {}
     for _, row in df.iterrows():
         c = row["_company"]
@@ -405,10 +625,27 @@ def main():
         if c not in company_type and pd.notna(t) and str(t).strip():
             company_type[c] = str(t).strip()
 
+    # ---------------- 商品別サマリー（会社×商品ごとに、一番新しい納品の評価を1件として数える） ----------------
+    pair_latest = {}
+    for i_, pr, d_ in zip(df.index, df["_pair"], df["_date_parsed"]):
+        key_d = d_ or datetime.min
+        if pr not in pair_latest or key_d >= pair_latest[pr][0]:
+            pair_latest[pr] = (key_d, i_)
+    prod_stats = {}
+    for pr, (_, i_) in pair_latest.items():
+        name = strip_maker_code(pr[1])
+        st = prod_stats.setdefault(name, {"提供": 0, "採用": 0, "不採用": 0, "検討中": 0, "未回収": 0, "要確認": 0, "注文": 0})
+        e_ = ev[i_]
+        st["提供"] += 1
+        st["要確認" if e_["unknown"] else (e_["status"] or "未回収")] += 1
+        if pr in converted_pairs:
+            st["注文"] += 1
+
     # ---------------- Excel生成 ----------------
     wb = Workbook()
     ws = wb.active
     ws.title = "サンプル結果"
+    LAST_COL = 9  # I
 
     def set_row(row_idx, text, bold=False, size=11, color=None):
         cell = ws.cell(row=row_idx, column=1, value=text)
@@ -419,8 +656,8 @@ def main():
     set_row(1, f"{args.maker_name}様サンプルフィードバック", bold=True, size=18)
     set_row(2, f"サンプル提供数：{n_provided}件（商品単位）")
     set_row(3, f"注文転換数：{n_converted}件（サンプル納品後に同じ商品が通常注文された数）")
-    cell4 = set_row(4, f"注文転換率：{rate*100:.1f}%", bold=True, color="FF0000")
-    # 会社単位（そのメーカーの商品を1件でも注文した会社）はE列に並べる
+    set_row(4, f"注文転換率：{rate*100:.1f}%", bold=True, color="FF0000")
+
     def set_row_e(row_idx, text, bold=False, color=None):
         c = ws.cell(row=row_idx, column=5, value=text)
         c.font = Font(name=FONT_NAME, size=11, bold=bold, color=color)
@@ -430,16 +667,89 @@ def main():
     set_row_e(4, f"注文転換率（会社単位）：{rate_co*100:.1f}%", bold=True, color="FF0000")
 
     set_row(6, period_str)
-    legend = ws.cell(row=6, column=7, value="評価：○採用　×不採用　△検討中")
-    legend.font = Font(name=FONT_NAME, size=10)
-    legend.alignment = Alignment(vertical="center", wrap_text=False)
     today = datetime.now()
-    updater_cell = ws.cell(row=6, column=9, value=f"{today.year}/{today.month}/{today.day}　なごみや")
+    updater_cell = ws.cell(row=6, column=LAST_COL, value=f"{today.year}/{today.month}/{today.day}　なごみや")
     updater_cell.font = Font(name=FONT_NAME, size=11)
     updater_cell.alignment = Alignment(vertical="center", wrap_text=False, horizontal="right")
 
-    headers = ["納品日", "業態", "会社名", "配送先都道府県", "商品名", "サンプル用途", "評価", "サンプル評価結果", "注文有無"]
-    header_row = 7
+    # 商品別サマリー表（A〜C=商品名 / D=提供数 / E=結果の内訳 / F=採用率 / G=注文社数）
+    set_row(8, "商品別サマリー（結果の内訳・採用率・注文社数）", bold=True)
+    sr = 9
+
+    def sum_row(row_idx, vals, header=False):
+        ws.merge_cells(start_row=row_idx, start_column=1, end_row=row_idx, end_column=3)
+        for col in range(1, 8):
+            cell = ws.cell(row=row_idx, column=col, value=vals.get(col))
+            cell.font = Font(name=FONT_NAME, size=11, bold=header)
+            cell.border = BORDER_ALL
+            cell.alignment = Alignment(vertical="center", wrap_text=True,
+                                       horizontal=("center" if (header or col in (4, 7)) else None))
+            if header:
+                cell.fill = GREY_FILL
+
+    sum_row(sr, {1: "商品名", 4: "提供数", 5: "結果の内訳", 6: "採用率（採用÷採用+不採用）", 7: "注文社数"}, header=True)
+    ws.row_dimensions[sr].height = 32
+    sr += 1
+    for name, st in sorted(prod_stats.items(), key=lambda kv: (-kv[1]["提供"], kv[0])):
+        parts_ = [f"{k}{st[k]}" for k in ("採用", "不採用", "検討中", "未回収", "要確認") if st[k]]
+        sum_row(sr, {1: name, 4: st["提供"], 5: "／".join(parts_) or "—",
+                     6: rate_text(st["採用"], st["不採用"]), 7: st["注文"]})
+        sr += 1
+    note = ws.cell(row=sr, column=1, value="※採用率は「採用」と「不採用」だけで計算（検討中・未回収は含めない）。5件未満は参考値。")
+    note.font = Font(name=FONT_NAME, size=9, color="666666")
+    note.alignment = Alignment(vertical="center", wrap_text=False)
+
+    # 業態別（提供社数・注文社数）: 商品別サマリーの右側（I〜K列）に円グラフで置く。
+    # 円グラフを作れない環境（日本語フォントなし等）では、同じ場所に小さな表で置く
+    biz_stats = {}
+    for c in provided_companies:
+        t = company_type.get(c, "(不明)")
+        st_ = biz_stats.setdefault(t, {"提供": 0, "転換": 0})
+        st_["提供"] += 1
+        if c in companies_converted:
+            st_["転換"] += 1
+    biz_list = sorted(biz_stats.items(), key=lambda kv: kv[1]["提供"], reverse=True)
+    biz_first = 9
+    PIE_W, PIE_H = 480, 210
+    png = make_biz_pie_png(biz_list, PIE_W, PIE_H)
+    if png:
+        import io
+        from openpyxl.drawing.image import Image as XLImage
+        img = XLImage(io.BytesIO(png))
+        img.width, img.height = PIE_W, PIE_H
+        ws.add_image(img, f"I{biz_first}")
+        # サマリーの行の高さを文章量から決め、グラフが収まる行数までデータ表を下げる
+        ws.row_dimensions[biz_first].height = 32
+        for rr, name_ in enumerate(sorted(prod_stats, key=lambda k: (-prod_stats[k]["提供"], k)), start=biz_first + 1):
+            st_ = prod_stats[name_]
+            parts_ = [f"{k}{st_[k]}" for k in ("採用", "不採用", "検討中", "未回収", "要確認") if st_[k]]
+            ws.row_dimensions[rr].height = max(18, est_lines("／".join(parts_), COLUMN_WIDTHS["E"]) * 15)
+        need_pt, cum, rr = PIE_H * 0.75, 0, biz_first
+        while cum < need_pt:
+            cum += ws.row_dimensions[rr].height or 15
+            rr += 1
+        biz_last = max(sr + 1, rr)
+    else:
+        biz_last = biz_first + len(biz_list) + 1  # 見出し1行＋業態＋合計1行
+        biz_overflow = biz_last > sr + 1
+        biz_size = 9 if biz_overflow else 11
+        t_cell = ws.cell(row=8, column=9, value="業態別（提供社数／注文社数）")
+        t_cell.font = Font(name=FONT_NAME, size=11, bold=True)
+        t_cell.alignment = Alignment(vertical="center", wrap_text=False)
+        lines_ = [(f"{biz}　{st_['提供']}社／注文{st_['転換']}社", False) for biz, st_ in biz_list]
+        lines_.append((f"合計　{n_companies}社／注文{n_converted_co}社", True))
+        for k, (txt, bold_) in enumerate(lines_):
+            cell = ws.cell(row=biz_first + k, column=9, value=txt)
+            cell.font = Font(name=FONT_NAME, size=biz_size, bold=bold_)
+            cell.border = BORDER_ALL
+            cell.alignment = Alignment(vertical="center", wrap_text=False)
+        biz_last = biz_first + len(lines_) - 1
+        if biz_overflow:
+            for rr in range(sr + 1, biz_last + 1):
+                ws.row_dimensions[rr].height = 14
+
+    headers = ["納品日", "業態", "会社名", "配送先都道府県", "商品名", "サンプル用途", "評価", "注文有無", "コメント"]
+    header_row = max(sr + 2, biz_last + 2)
     for i, h in enumerate(headers, start=1):
         c = ws.cell(row=header_row, column=i, value=h)
         c.font = Font(name=FONT_NAME, size=11, bold=True)
@@ -453,55 +763,59 @@ def main():
         n_rows = max(len(products), 1)
         start_row = row_ptr
         end_row = row_ptr + n_rows - 1
+        evs = [ev[i_] for i_ in g.index]
 
         d_parsed = parse_date(date_val)
         date_display = f"{d_parsed:%Y/%m/%d}" if d_parsed else date_val
-
         first = g.iloc[0]
-        result_text = str(first[o_result]).strip() if o_result else ""
-        # 「評価都合／採用数」はメーカーに不要なので表示しない（集計には内部で使う）
-        g_value = clean_result_text(result_text)
 
         merged_values = {
-            "A": date_display,
-            "B": first.get(o_type, "") if o_type else "",
-            "C": company,
-            "D": first.get(o_pref, ""),
-            "F": str(first[o_usage]).strip() if o_usage else "",
-            "H": g_value,
+            1: date_display,
+            2: first.get(o_type, "") if o_type else "",
+            3: company,
+            4: first.get(o_pref, ""),
+            6: mask_private(str(first[o_usage]).strip()) if o_usage else "",
         }
+        # 従来の書き方の評価文は注文全体の文章なので、商品の行をまたいで結合する
+        legacy_comment = (not evs[0]["structured"]) and bool(evs[0]["comment"])
+        if legacy_comment:
+            merged_values[9] = evs[0]["comment"]
 
-        for col_letter, value in merged_values.items():
-            col_idx = "ABCDEFGHI".index(col_letter) + 1
+        for col_idx, value in merged_values.items():
             cell = ws.cell(row=start_row, column=col_idx, value=value)
-            cell.font = Font(name=FONT_NAME, size=11,
-                              bold=False)
+            cell.font = Font(name=FONT_NAME, size=11)
             cell.alignment = Alignment(vertical="center", wrap_text=True)
             if end_row > start_row:
                 ws.merge_cells(start_row=start_row, start_column=col_idx,
-                                end_row=end_row, end_column=col_idx)
-            for r in range(start_row, end_row + 1):
-                ws.cell(row=r, column=col_idx).border = BORDER_ALL
+                               end_row=end_row, end_column=col_idx)
+            for r_ in range(start_row, end_row + 1):
+                ws.cell(row=r_, column=col_idx).border = BORDER_ALL
 
         for offset, product in enumerate(products):
             r = start_row + offset
-            cell = ws.cell(row=r, column=5, value=product)
+            e_ = evs[offset]
+            cell = ws.cell(row=r, column=5, value=strip_maker_code(product) if False else product)
             cell.font = Font(name=FONT_NAME, size=11)
             cell.alignment = Alignment(vertical="center", wrap_text=True)
             cell.border = BORDER_ALL
 
-            # 評価マーク（商品ごと）。特定できない場合は空欄＋黄色（担当者が確認して入力する）
-            mrow = g.iloc[offset]
-            mcell = ws.cell(row=r, column=7, value=mrow["_mark"] or None)
-            mcell.font = Font(name=FONT_NAME, size=14, bold=True)
-            mcell.alignment = Alignment(horizontal="center", vertical="center")
-            mcell.border = BORDER_ALL
-            if mrow["_mark_unknown"]:
-                mcell.fill = YELLOW_FILL
+            # 評価（○採用 ×不採用 △検討中 －未回収）。特定できないときは「要確認」（オレンジ）
+            if e_["unknown"]:
+                label, fill_hex, font_hex = "要確認", None, "C00000"
+            else:
+                label, fill_hex, font_hex = STATUS_STYLE[e_["status"] or "未回収"]
+            gcell = ws.cell(row=r, column=7, value=label)
+            gcell.font = Font(name=FONT_NAME, size=11, bold=True, color=font_hex)
+            gcell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            gcell.border = BORDER_ALL
+            if e_["unknown"]:
+                gcell.fill = ORANGE_FILL
+            elif fill_hex:
+                gcell.fill = PatternFill("solid", start_color=fill_hex, end_color=fill_hex)
 
             # 注文有無は商品ごと（サンプルと同じ商品が同じ会社から注文されたか）
             has_order = (company, str(product).strip()) in converted_pairs
-            hcell = ws.cell(row=r, column=9, value="✅ 注文あり" if has_order else "－ なし")
+            hcell = ws.cell(row=r, column=8, value="✅ 注文あり" if has_order else "－ なし")
             hcell.font = Font(name=FONT_NAME, size=11, bold=has_order,
                               color=("375623" if has_order else "999999"))
             if has_order:
@@ -509,46 +823,30 @@ def main():
             hcell.alignment = Alignment(vertical="center", wrap_text=True)
             hcell.border = BORDER_ALL
 
+            if not legacy_comment:
+                c_ = ws.cell(row=r, column=9, value=e_["comment"] or None)
+                c_.font = Font(name=FONT_NAME, size=11)
+                c_.alignment = Alignment(vertical="center", wrap_text=True)
+                c_.border = BORDER_ALL
+
+        # 行の高さ（結合セルは自動調整されないので、文章の量から決める）
+        merged_need = max(est_lines(merged_values[6], COLUMN_WIDTHS["F"]),
+                          est_lines(merged_values.get(9, ""), COLUMN_WIDTHS["I"]),
+                          est_lines(company, COLUMN_WIDTHS["C"])) * 15
+        for offset, product in enumerate(products):
+            e_ = evs[offset]
+            own = max(est_lines(product, COLUMN_WIDTHS["E"]),
+                      0 if legacy_comment else est_lines(e_["comment"], COLUMN_WIDTHS["I"])) * 15
+            ws.row_dimensions[start_row + offset].height = max(18, own, merged_need / n_rows)
+
         row_ptr = end_row + 1
 
     for col_letter, width in COLUMN_WIDTHS.items():
         ws.column_dimensions[col_letter].width = width
 
-    # ---------------- 業態別（提供社数・注文社数）: 同じシートの下に置く ----------------
-    biz_stats = {}
-    for c in provided_companies:
-        t = company_type.get(c, "(不明)")
-        st = biz_stats.setdefault(t, {"提供": 0, "転換": 0})
-        st["提供"] += 1
-        if c in companies_converted:
-            st["転換"] += 1
+    r = row_ptr - 1  # 印刷範囲の最終行（データ表の最後）
 
-    r = row_ptr + 1
-    t_cell = ws.cell(row=r, column=1, value="業態別（提供社数・注文社数）")
-    t_cell.font = Font(name=FONT_NAME, size=11, bold=True)
-    t_cell.alignment = Alignment(vertical="center", wrap_text=False)
-    r += 1
-
-    def biz_row(row_idx, label, n_prov, n_conv, header=False, bold=False):
-        ws.merge_cells(start_row=row_idx, start_column=1, end_row=row_idx, end_column=2)
-        vals = {1: label, 3: n_prov, 4: n_conv}
-        for col in (1, 2, 3, 4):
-            cell = ws.cell(row=row_idx, column=col, value=vals.get(col))
-            cell.font = Font(name=FONT_NAME, size=11, bold=(header or bold))
-            cell.border = BORDER_ALL
-            cell.alignment = Alignment(vertical="center", wrap_text=True,
-                                       horizontal=("center" if (header or col > 2) else None))
-            if header:
-                cell.fill = GREY_FILL
-
-    biz_row(r, "業態", "提供社数", "注文社数", header=True)
-    r += 1
-    for biz, st in sorted(biz_stats.items(), key=lambda kv: kv[1]["提供"], reverse=True):
-        biz_row(r, biz, st["提供"], st["転換"])
-        r += 1
-    biz_row(r, "合計", n_companies, n_converted_co, bold=True)
-
-    # ---------------- 印刷設定: A4横・1ページ幅に収める・印刷範囲はA1〜H最終行 ----------------
+    # ---------------- 印刷設定: A4横・1ページ幅に収める・印刷範囲はA1〜K最終行 ----------------
     ws.page_setup.orientation = "landscape"
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
     ws.page_setup.fitToWidth = 1
