@@ -139,7 +139,7 @@ const YELLOW_FILL = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFFF
 const GREEN_FILL = { type: "pattern", pattern: "solid", fgColor: { argb: "FFE2EFDA" } };
 const THIN_GREY = { style: "thin", color: { argb: "FFBFBFBF" } };
 const BORDER_ALL = { top: THIN_GREY, bottom: THIN_GREY, left: THIN_GREY, right: THIN_GREY };
-const COLUMN_WIDTHS = { A: 14.6, B: 15.1, C: 31.6, D: 11.9, E: 37.0, F: 35.2, G: 8.0, H: 71.4, I: 14.0 };
+const COLUMN_WIDTHS = { A: 14.6, B: 15.1, C: 28.0, D: 11.9, E: 37.0, F: 30.0, G: 12.0, H: 12.0, I: 70.0 };
 
 const CORP_PREFIXES = ["株式会社", "有限会社", "合同会社", "（株）", "(株)", "（有）", "(有)"];
 
@@ -224,7 +224,26 @@ function cleanResultText(text) {
 const MARK_OK = "○", MARK_NG = "×", MARK_REVIEW = "△";
 
 function normalizeProductName(name) {
-  return stripMakerCode(String(name || "")).normalize("NFKC").replace(/\s+/g, "");
+  return stripMakerCode(String(name || "").normalize("NFKC").trim()).replace(/\(ID[:：]\d+\)/g, "").replace(/\s+/g, "");
+}
+
+// パネルのルール形式「【採用】[コード] 商品名（ID:123）｜…｜感想」から商品ごとに判定。該当なしは null
+const MARK_BY_STATUS = { "採用": "○", "不採用": "×", "検討中": "△" };
+function judgeByStatusBlocks(body, products) {
+  const segs = body.replace(/\r\n/g, "\n").split(/【(採用|不採用|検討中)】/);
+  if (segs.length < 3) return null;
+  const marks = new Array(products.length).fill(null);
+  let matched = false;
+  for (let i = 1; i < segs.length - 1; i += 2) {
+    const head = segs[i + 1].trim().split(/[｜|\n]/)[0];
+    const bname = normalizeProductName(head);
+    products.forEach((prod, k) => {
+      const pn = normalizeProductName(prod);
+      if (bname && pn && (bname === pn || bname.includes(pn) || pn.includes(bname))) { matched = true; marks[k] = MARK_BY_STATUS[segs[i]]; }
+    });
+  }
+  if (!matched) return null;
+  return marks.map(m => ({ mark: m || "", unknown: m === null }));
 }
 
 // 文章から ○/×/△ のどれか1つに決まれば返す。決まらない（空・複数混在）ときは null
@@ -248,6 +267,9 @@ function judgeMarks(text, adoptRaw, products) {
   const blank = () => Array.from({ length: n }, () => ({ mark: "", unknown: false }));
   if ((!body && !adoptOk) || body === "未回収") return blank();
 
+  const byStatus = judgeByStatusBlocks(body, products);
+  if (byStatus) return byStatus;
+
   const parts = body.replace(/\r\n/g, "\n").split(/【([^】]+)】/);
   if (parts.length >= 3) {
     const marks = new Array(n).fill(null);
@@ -267,6 +289,184 @@ function judgeMarks(text, adoptRaw, products) {
   const kinds = [[ok, MARK_OK], [ng, MARK_NG], [rev, MARK_REVIEW]].filter(x => x[0]).map(x => x[1]);
   if (kinds.length === 1) return Array.from({ length: n }, () => ({ mark: kinds[0], unknown: false }));
   return Array.from({ length: n }, () => ({ mark: "", unknown: true }));
+}
+
+// ---------------- パネルの記録形式（【採用】【不採用】【検討中】【未回収】）の読み取り ----------------
+const STRUCT_LINE_RE = /^\s*(?:\d{1,2}:\d{2}\s+\d{4}\/\d{1,2}\/\d{1,2}\s+)?【(採用|不採用|検討中|未回収)】(.*)$/;
+const FIELD_RE = /^(良かった点|合わなかった点|発注|再提案|状況|試食時期)[：:]\s*(.*)$/;
+const STATUS_OF_MARK = { "○": "採用", "×": "不採用", "△": "検討中" };
+const MARK_OF_STATUS = { "採用": "○", "不採用": "×", "検討中": "△", "未回収": "" };
+const STATUS_STYLE = {
+  "採用": ["○ 採用", "FFDDEBF7", "FF1F4E79"],
+  "不採用": ["× 不採用", "FFFCE4E4", "FF9C0006"],
+  "検討中": ["△ 検討中", "FFFFF2CC", "FF7F6000"],
+  "未回収": ["－ 未回収", null, "FF999999"],
+};
+const ORANGE_FILL = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFFD9B3" } };
+
+// メーカーに見せない情報（日程調整の通知・メールアドレス・電話番号）を除く
+function maskPrivate(text) {
+  const t = String(text || "")
+    .replace(/予約タイトル[\s\S]*?調整用URL[^\n]*(?:\n\s*https?:\/\/\S+)?/g, "")
+    .replace(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, "（連絡先省略）")
+    .replace(/0\d{1,4}[-ー−]\d{1,4}[-ー−]\d{3,4}/g, "（連絡先省略）");
+  return maskNames(t).trim();
+}
+
+// 個人名を除く：行末の担当者名（例「…了承済　太田」）と、「○○様／さん／氏」の名前
+const STAFF_NAMES = "太田|福岡|小泉|髙木|高木|石崎|中村|渡邊|渡辺|渡部";
+const STAFF_TAIL_RE = new RegExp("[ \\t　、,]+(?:" + STAFF_NAMES + ")(?:[ \\t　]*(?:さん|様))?[ \\t　]*$", "gm");
+const HONORIFIC_RE = /([一-龥々ァ-ヶ]{2,4})(様|さん|氏)/g;
+const HONORIFIC_SKIP = ["担当", "客", "皆", "貴", "各", "先", "店長", "社長", "オーナー", "代表", "ご"];
+// 「焼き芋屋さん」「業者さん」のように、職業・店・部署などにさんが付いたものは名前ではない
+const HONORIFIC_SKIP_END = ["屋", "店", "社", "者", "員", "長", "園", "場", "人", "家", "業", "舗", "課", "部", "院", "局", "所", "庁"];
+function maskNames(text) {
+  return text.replace(STAFF_TAIL_RE, "").replace(HONORIFIC_RE, (w, base) =>
+    (HONORIFIC_SKIP.some(k => base.includes(k)) || HONORIFIC_SKIP_END.some(k => base.endsWith(k))) ? w : "（氏名省略）");
+}
+
+// パネルで作った文章から、商品ごとの行と、注文全体の未回収の行を取り出す
+function parseStructured(text) {
+  const items = [];
+  let orderLevel = null;
+  for (const line of String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n")) {
+    const m = STRUCT_LINE_RE.exec(line);
+    if (!m) continue;
+    const parts = m[2].split(/[｜|]/).map(x => x.trim());
+    const head = parts[0] || "";
+    const fields = {};
+    const comments = [];
+    for (const x of parts.slice(1)) {
+      const mm = FIELD_RE.exec(x);
+      if (mm) fields[mm[1]] = mm[2].trim();
+      else if (x) comments.push(x);
+    }
+    const hm = FIELD_RE.exec(head);
+    if (hm) { // 「【未回収】状況：電話に出ない」= 注文全体の未回収
+      fields[hm[1]] = hm[2].trim();
+      orderLevel = { status: m[1], fields, comment: comments.join("｜") };
+    } else {
+      items.push({ status: m[1], product: head, fields, comment: comments.join("｜") });
+    }
+  }
+  return { items, orderLevel };
+}
+
+function buildEval(status, fields, comment, structured, unknown) {
+  let reasons = "";
+  if (status === "採用" && fields["良かった点"]) reasons = "良かった点：" + fields["良かった点"].replace(/,/g, "、");
+  else if (status === "不採用" && fields["合わなかった点"]) reasons = "合わなかった点：" + fields["合わなかった点"].replace(/,/g, "、");
+  const outlook = [];
+  if (status === "採用" && fields["発注"]) outlook.push("発注：" + fields["発注"]);
+  if (status === "不採用" && fields["再提案"]) outlook.push("再提案：" + fields["再提案"]);
+  if ((status === "検討中" || status === "未回収") && fields["状況"]) outlook.push("状況：" + fields["状況"]);
+  if (fields["試食時期"]) outlook.push("試食時期：" + fields["試食時期"]);
+  const masked = maskPrivate(comment);
+  // 理由・発注見込み・状況・コメントは1つの「コメント」欄にまとめて出す（記録がまだ少ないため）
+  const combined = [reasons, outlook.join("　"), masked].filter(x => x).join("\n");
+  return { status, mark: MARK_OF_STATUS[status] || "", unknown: !!unknown, reasons, outlook: outlook.join("\n"),
+           comment: combined, structured: structured !== false };
+}
+
+// 1つの受注について、商品ごとの評価（状態・理由・発注見込み・コメントなど）の配列を返す。
+// パネルの記録形式があれば【状態】の行を商品名で突き合わせて使う。
+// なければ従来の文章から ○×△ を推定する（担当者が確認する前提）
+function judgeOrderRows(text, adoptRaw, products) {
+  const n = products.length;
+  const { items, orderLevel } = parseStructured(text);
+  if (items.length || orderLevel) {
+    const rows = new Array(n).fill(null);
+    let matched = false;
+    for (const it of items) {
+      const bname = normalizeProductName(it.product);
+      products.forEach((prod, k) => {
+        const pn = normalizeProductName(prod);
+        if (bname && pn && (bname === pn || bname.includes(pn) || pn.includes(bname))) {
+          rows[k] = buildEval(it.status, it.fields, it.comment);
+          matched = true;
+        }
+      });
+    }
+    if (matched || orderLevel) {
+      return rows.map(r => {
+        if (r) return r;
+        if (orderLevel) return buildEval("未回収", orderLevel.fields, orderLevel.comment);
+        return buildEval("", {}, "", true, true);
+      });
+    }
+    // パネル形式の行はあるのにどの商品とも一致しない（商品名の食い違いなど）→ 要確認にして本文を見せる
+    const raw = maskPrivate(cleanResultText(text));
+    return products.map(() => buildEval("", {}, raw, false, true));
+  }
+  // 従来の書き方
+  const body = cleanResultText(text);
+  const marks = judgeMarks(text, adoptRaw, products);
+  const legacyText = body === "未回収" ? "" : maskPrivate(body);
+  return marks.map(m => {
+    if (m.unknown) return buildEval("", {}, legacyText, false, true);
+    if (m.mark) return buildEval(STATUS_OF_MARK[m.mark], {}, legacyText, false);
+    return buildEval("未回収", {}, "", false);
+  });
+}
+
+// セルに折り返して表示したときのおおよその行数（全角は幅2として数える）
+function estLines(text, width) {
+  let n = 0;
+  for (const line of String(text || "").split("\n")) {
+    let w = 0;
+    for (const ch of line) w += ch.charCodeAt(0) > 255 ? 2 : 1;
+    n += Math.max(1, Math.ceil(w / Math.max(Math.floor(width) - 1, 1)));
+  }
+  return n;
+}
+
+function rateText(nOk, nNg) {
+  const d = nOk + nNg;
+  if (d === 0) return "—";
+  const t = `${Math.round(nOk / d * 100)}%（${nOk}/${d}）`;
+  return d < 5 ? t + " 参考値" : t;
+}
+
+// 業態別の提供社数を円グラフ（PNGのdata URL）にする。作れない環境では null
+const BIZ_PIE_COLORS = ["#4472C4", "#ED7D31", "#A5A5A5", "#FFC000", "#5B9BD5", "#70AD47", "#BFBFBF"];
+function makeBizPieDataUrl(bizList, W, H) {
+  try {
+    const cv = document.createElement("canvas");
+    cv.width = W * 2; cv.height = H * 2;
+    const g = cv.getContext("2d");
+    if (!g) return null;
+    g.scale(2, 2);
+    g.fillStyle = "#ffffff"; g.fillRect(0, 0, W, H);
+    let items = bizList.map(([b, st]) => [b, st.提供, st.転換]);
+    if (items.length > 6) { // 多いときは上位6つ＋「上記以外」
+      const rest = items.slice(6);
+      items = items.slice(0, 6).concat([["上記以外", rest.reduce((a, x) => a + x[1], 0), rest.reduce((a, x) => a + x[2], 0)]]);
+    }
+    const total = items.reduce((a, x) => a + x[1], 0) || 1;
+    const font = '"Yu Gothic","Meiryo","Hiragino Sans","Noto Sans CJK JP",sans-serif';
+    g.fillStyle = "#000"; g.font = `bold 13px ${font}`; g.textBaseline = "top";
+    g.fillText("業態別　提供社数（注文社数）", 12, 8);
+    const cx = 92, cy = 118, r = 72;
+    let ang = -Math.PI / 2;
+    items.forEach((it, i) => {
+      const da = it[1] / total * Math.PI * 2;
+      g.beginPath(); g.moveTo(cx, cy); g.arc(cx, cy, r, ang, ang + da); g.closePath();
+      g.fillStyle = BIZ_PIE_COLORS[i]; g.fill();
+      g.strokeStyle = "#fff"; g.lineWidth = 1; g.stroke();
+      ang += da;
+    });
+    g.font = `11px ${font}`; g.textBaseline = "middle";
+    const ly0 = cy - (items.length * 21) / 2 + 10;
+    items.forEach((it, i) => {
+      const y = ly0 + i * 21;
+      g.fillStyle = BIZ_PIE_COLORS[i]; g.fillRect(180, y - 5, 12, 10);
+      g.fillStyle = "#000";
+      g.fillText(`${it[0]}　${it[1]}社（${Math.round(it[1] / total * 100)}%）／注文${it[2]}社`, 198, y);
+    });
+    return cv.toDataURL("image/png");
+  } catch (e) {
+    return null;
+  }
 }
 
 function formatDateJP(d) {
@@ -486,7 +686,7 @@ async function generate() {
       __dateParsed: o_date ? parseDateJP(r[o_date]) : null,
     }));
 
-    // 商品ごとの評価マーク（受注番号ごとに評価文を見て、商品行ごとに ○×△ を決める）
+    // 商品ごとの評価（受注番号ごとに評価文を読み、商品行ごとに 状態・理由・見込み・コメントを決める）
     const byOrder = new Map();
     df.forEach(r => {
       const k = String(r[o_orderno] || "");
@@ -494,10 +694,10 @@ async function generate() {
       byOrder.get(k).push(r);
     });
     for (const rows of byOrder.values()) {
-      const res = judgeMarks(o_result ? String(rows[0][o_result] || "") : "",
-                             o_adopt ? String(rows[0][o_adopt] || "") : "",
-                             rows.map(r => r[o_product]));
-      rows.forEach((r, i) => { r.__mark = res[i].mark; r.__markUnknown = res[i].unknown; });
+      const res = judgeOrderRows(o_result ? String(rows[0][o_result] || "") : "",
+                                 o_adopt ? String(rows[0][o_adopt] || "") : "",
+                                 rows.map(r => r[o_product]));
+      rows.forEach((r, i) => { r.__ev = res[i]; });
     }
 
     if (df.length === 0) {
@@ -556,13 +756,15 @@ async function generate() {
       if (a.__company !== b.__company) return a.__company < b.__company ? -1 : 1;
       const ad = a.__dateParsed ? a.__dateParsed.getTime() : Infinity;
       const bd = b.__dateParsed ? b.__dateParsed.getTime() : Infinity;
-      return ad - bd;
+      if (ad !== bd) return ad - bd;
+      const ao = String(a[o_orderno] || ""), bo = String(b[o_orderno] || "");
+      return ao < bo ? -1 : (ao > bo ? 1 : 0);
     });
 
     const groups = [];
     let curKey = null, curGroup = null;
     for (const r of df) {
-      const key = r.__company + "||" + (o_date ? r[o_date] : "");
+      const key = r.__company + "||" + (o_date ? r[o_date] : "") + "||" + String(r[o_orderno] || "");
       if (key !== curKey) {
         curGroup = { company: r.__company, dateVal: o_date ? r[o_date] : "", rows: [] };
         groups.push(curGroup);
@@ -608,12 +810,89 @@ async function generate() {
     setCell(ws, 3, 5, `注文転換社数：${nConvertedCo}社（サンプル納品後に同じ商品を通常注文）`, { border: false, alignment: { wrapText: false } });
     setCell(ws, 4, 5, `注文転換率（会社単位）：${(rateCo * 100).toFixed(1)}%`, { font: { bold: true, color: { argb: "FFFF0000" } }, border: false, alignment: { wrapText: false } });
     setCell(ws, 6, 1, periodStr, { border: false, alignment: { wrapText: false } });
-    setCell(ws, 6, 7, "評価：○採用　×不採用　△検討中", { font: { size: 10 }, border: false, alignment: { wrapText: false, horizontal: "left" } });
     const today = new Date();
     setCell(ws, 6, 9, `${today.getFullYear()}/${today.getMonth() + 1}/${today.getDate()}　なごみや`, { border: false, alignment: { wrapText: false, horizontal: "right" } });
 
-    const headers = ["納品日", "業態", "会社名", "配送先都道府県", "商品名", "サンプル用途", "評価", "サンプル評価結果", "注文有無"];
-    const headerRow = 7;
+    // 商品別サマリー（会社×商品ごとに、一番新しい納品の評価を1件として数える）
+    const pairLatest = new Map();
+    for (const r of df) {
+      const t = r.__dateParsed ? r.__dateParsed.getTime() : -Infinity;
+      const cur = pairLatest.get(r.__pair);
+      if (!cur || t >= cur.t) pairLatest.set(r.__pair, { t, r });
+    }
+    const prodStats = new Map();
+    for (const [pr, { r }] of pairLatest) {
+      const name = stripMakerCode(pr.split("\u0001")[1] || "");
+      if (!prodStats.has(name)) prodStats.set(name, { 提供: 0, 採用: 0, 不採用: 0, 検討中: 0, 未回収: 0, 要確認: 0, 注文: 0 });
+      const st = prodStats.get(name);
+      st.提供 += 1;
+      st[r.__ev.unknown ? "要確認" : (r.__ev.status || "未回収")] += 1;
+      if (convertedPairs.has(pr)) st.注文 += 1;
+    }
+
+    setCell(ws, 8, 1, "商品別サマリー（結果の内訳・採用率・注文社数）", { font: { bold: true }, border: false, alignment: { wrapText: false } });
+    let sr = 9;
+    const writeSumRow = (r, vals, header) => {
+      ws.mergeCells(r, 1, r, 3);
+      for (let col = 1; col <= 7; col++) {
+        const v = vals[col];
+        if (col === 2 || col === 3) { // 結合セルの2・3列目は値を触らず、枠線と背景色だけ付ける
+          const c = ws.getCell(r, col);
+          c.border = BORDER_ALL;
+          if (header) c.fill = GREY_FILL;
+          continue;
+        }
+        setCell(ws, r, col, v === undefined ? null : v, {
+          font: { bold: !!header }, fill: header ? GREY_FILL : undefined,
+          alignment: { horizontal: (header || col === 4 || col === 7) ? "center" : "left", wrapText: true },
+        });
+      }
+    };
+    writeSumRow(sr, { 1: "商品名", 4: "提供数", 5: "結果の内訳", 6: "採用率（採用÷採用+不採用）", 7: "注文社数" }, true);
+    ws.getRow(sr).height = 32;
+    sr += 1;
+    const sortedProds = Array.from(prodStats.entries()).sort((x, y) => (y[1].提供 - x[1].提供) || (x[0] < y[0] ? -1 : (x[0] > y[0] ? 1 : 0)));
+    for (const [name, st] of sortedProds) {
+      const parts = ["採用", "不採用", "検討中", "未回収", "要確認"].filter(k => st[k]).map(k => `${k}${st[k]}`);
+      writeSumRow(sr, { 1: name, 4: st.提供, 5: parts.join("／") || "—", 6: rateText(st.採用, st.不採用), 7: st.注文 }, false);
+      sr += 1;
+    }
+    setCell(ws, sr, 1, "※採用率は「採用」と「不採用」だけで計算（検討中・未回収は含めない）。5件未満は参考値。",
+            { font: { size: 9, color: { argb: "FF666666" } }, border: false, alignment: { wrapText: false } });
+
+    // 業態別（提供社数・注文社数）: 商品別サマリーの右側（I〜K列）に円グラフで置く。
+    // 円グラフを作れない環境では、同じ場所に小さな表で置く
+    const bizList = Object.entries(bizStats).sort((x, y) => y[1].提供 - x[1].提供);
+    const bizFirst = 9;
+    const PIE_W = 480, PIE_H = 210;
+    const pieUrl = makeBizPieDataUrl(bizList, PIE_W, PIE_H);
+    let bizLast;
+    if (pieUrl) {
+      const imgId = wb.addImage({ base64: pieUrl, extension: "png" });
+      ws.addImage(imgId, { tl: { col: 8, row: bizFirst - 1 }, ext: { width: PIE_W, height: PIE_H } });
+      // サマリーの行の高さを文章量から決め、グラフが収まる行数までデータ表を下げる
+      ws.getRow(bizFirst).height = 32;
+      sortedProds.forEach(([name, st], i) => {
+        const parts = ["採用", "不採用", "検討中", "未回収", "要確認"].filter(k => st[k]).map(k => `${k}${st[k]}`);
+        ws.getRow(bizFirst + 1 + i).height = Math.max(18, estLines(parts.join("／"), COLUMN_WIDTHS.E) * 15);
+      });
+      const needPt = PIE_H * 0.75;
+      let cum = 0, rr = bizFirst;
+      while (cum < needPt) { cum += ws.getRow(rr).height || 15; rr += 1; }
+      bizLast = Math.max(sr + 1, rr);
+    } else {
+      const bizLines = bizList.map(([biz, st]) => [`${biz}　${st.提供}社／注文${st.転換}社`, false]);
+      bizLines.push([`合計　${nCompanies}社／注文${nConvertedCo}社`, true]);
+      bizLast = bizFirst + bizLines.length - 1;
+      const bizOverflow = bizLast > sr + 1;
+      const bizSize = bizOverflow ? 9 : 11;
+      setCell(ws, 8, 9, "業態別（提供社数／注文社数）", { font: { bold: true }, border: false, alignment: { wrapText: false } });
+      bizLines.forEach(([txt, bold], k) => setCell(ws, bizFirst + k, 9, txt, { font: { bold, size: bizSize }, alignment: { wrapText: false } }));
+      if (bizOverflow) for (let rr = sr + 1; rr <= bizLast; rr++) ws.getRow(rr).height = 14;
+    }
+
+    const headers = ["納品日", "業態", "会社名", "配送先都道府県", "商品名", "サンプル用途", "評価", "注文有無", "コメント"];
+    const headerRow = Math.max(sr + 2, bizLast + 2);
     headers.forEach((h, i) => {
       setCell(ws, headerRow, i + 1, h, { font: { bold: true }, fill: GREY_FILL, alignment: { horizontal: "center", wrapText: true } });
     });
@@ -629,43 +908,51 @@ async function generate() {
       const dateDisplay = dParsed ? formatDateJP(dParsed) : g.dateVal;
 
       const first = g.rows[0];
-      const resultText = o_result ? String(first[o_result] || "").trim() : "";
-      // 「評価都合／採用数」はメーカーに不要なので表示しない（集計には内部で使う）
-      const gValue = cleanResultText(resultText);
+      // 従来の書き方の評価文は注文全体の文章なので、商品の行をまたいで結合する
+      const legacyComment = !first.__ev.structured && !!first.__ev.comment;
 
-      const mergedValues = {
-        A: dateDisplay, B: (o_type && first[o_type]) || "", C: g.company, D: (o_pref && first[o_pref]) || "",
-        F: o_usage ? String(first[o_usage] || "").trim() : "", H: gValue,
-      };
+      const mergedValues = [
+        [1, dateDisplay], [2, (o_type && first[o_type]) || ""], [3, g.company], [4, (o_pref && first[o_pref]) || ""],
+        [6, o_usage ? maskPrivate(String(first[o_usage] || "").trim()) : ""],
+      ];
+      if (legacyComment) mergedValues.push([9, first.__ev.comment]);
 
-      const colIndexOf = { A: 1, B: 2, C: 3, D: 4, F: 6, H: 8 };
-      for (const [letter, value] of Object.entries(mergedValues)) {
-        const colIdx = colIndexOf[letter];
-        const opts = { alignment: { vertical: "middle", wrapText: true } };
-        setCell(ws, startRow, colIdx, value, opts);
-        if (endRow > startRow) {
-          ws.mergeCells(startRow, colIdx, endRow, colIdx);
-        }
-        for (let r = startRow; r <= endRow; r++) {
-          ws.getCell(r, colIdx).border = BORDER_ALL;
-        }
+      for (const [colIdx, value] of mergedValues) {
+        setCell(ws, startRow, colIdx, value, { alignment: { vertical: "middle", wrapText: true } });
+        if (endRow > startRow) ws.mergeCells(startRow, colIdx, endRow, colIdx);
+        for (let r = startRow; r <= endRow; r++) ws.getCell(r, colIdx).border = BORDER_ALL;
       }
 
       products.forEach((p, offset) => {
         const r = startRow + offset;
+        const e = g.rows[offset].__ev;
         setCell(ws, r, 5, p, {});
-        // 評価マーク（商品ごと）。特定できない場合は空欄＋黄色（担当者が確認して入力する）
-        const mrow = g.rows[offset];
-        setCell(ws, r, 7, mrow.__mark || null, {
-          font: { bold: true, size: 14 }, alignment: { horizontal: "center", vertical: "middle", wrapText: false },
-          fill: mrow.__markUnknown ? YELLOW_FILL : undefined,
+        // 評価（○採用 ×不採用 △検討中 －未回収）。特定できないときは「要確認」（オレンジ）
+        let label, fillArgb, fontArgb;
+        if (e.unknown) { label = "要確認"; fillArgb = null; fontArgb = "FFC00000"; }
+        else { [label, fillArgb, fontArgb] = STATUS_STYLE[e.status || "未回収"]; }
+        setCell(ws, r, 7, label, {
+          font: { bold: true, color: { argb: fontArgb } }, alignment: { horizontal: "center", vertical: "middle", wrapText: true },
+          fill: e.unknown ? ORANGE_FILL : (fillArgb ? { type: "pattern", pattern: "solid", fgColor: { argb: fillArgb } } : undefined),
         });
         // 注文有無は商品ごと（サンプル納品後に同じ商品が同じ会社から通常注文されたか）
         const hasOrder = convertedPairs.has(pairKey(g.company, p || ""));
         const hopts = { alignment: { vertical: "middle", wrapText: true } };
         if (hasOrder) { hopts.font = { bold: true, color: { argb: "FF375623" } }; hopts.fill = GREEN_FILL; }
         else { hopts.font = { color: { argb: "FF999999" } }; }
-        setCell(ws, r, 9, hasOrder ? "✅ 注文あり" : "－ なし", hopts);
+        setCell(ws, r, 8, hasOrder ? "✅ 注文あり" : "－ なし", hopts);
+        if (!legacyComment) setCell(ws, r, 9, e.comment || null, {});
+      });
+
+      // 行の高さ（結合セルは自動調整されないので、文章の量から決める）
+      const mergedNeed = Math.max(estLines(mergedValues[4][1], COLUMN_WIDTHS.F),
+                                  estLines(legacyComment ? first.__ev.comment : "", COLUMN_WIDTHS.I),
+                                  estLines(g.company, COLUMN_WIDTHS.C)) * 15;
+      products.forEach((p, offset) => {
+        const e = g.rows[offset].__ev;
+        const own = Math.max(estLines(p, COLUMN_WIDTHS.E),
+                             legacyComment ? 0 : estLines(e.comment, COLUMN_WIDTHS.I)) * 15;
+        ws.getRow(startRow + offset).height = Math.max(18, own, mergedNeed / nRows);
       });
 
       rowPtr = endRow + 1;
@@ -675,30 +962,9 @@ async function generate() {
       ws.getColumn(col).width = width;
     });
 
-    // ---------------- 業態別（提供社数・注文社数）: 同じシートの下に置く ----------------
-    let bizRow = rowPtr + 1;
-    setCell(ws, bizRow, 1, "業態別（提供社数・注文社数）", { font: { bold: true }, border: false, alignment: { wrapText: false } });
-    bizRow += 1;
-    const writeBizRow = (r, label, nProv, nConv, header, bold) => {
-      ws.mergeCells(r, 1, r, 2);
-      const font = { bold: !!(header || bold) };
-      setCell(ws, r, 1, label, { font, fill: header ? GREY_FILL : undefined, alignment: { horizontal: header ? "center" : "left", wrapText: true } });
-      // 結合セルの2列目は値を触らず、枠線と背景色だけ付ける（値を設定すると結合元の値が消えるため）
-      const c2 = ws.getCell(r, 2);
-      c2.border = BORDER_ALL;
-      if (header) c2.fill = GREY_FILL;
-      setCell(ws, r, 3, nProv, { font, fill: header ? GREY_FILL : undefined, alignment: { horizontal: "center" } });
-      setCell(ws, r, 4, nConv, { font, fill: header ? GREY_FILL : undefined, alignment: { horizontal: "center" } });
-    };
-    writeBizRow(bizRow, "業態", "提供社数", "注文社数", true, false);
-    bizRow += 1;
-    for (const [biz, st] of Object.entries(bizStats).sort((x, y) => y[1].提供 - x[1].提供)) {
-      writeBizRow(bizRow, biz, st.提供, st.転換, false, false);
-      bizRow += 1;
-    }
-    writeBizRow(bizRow, "合計", nCompanies, nConvertedCo, false, true);
+    const lastRow = rowPtr - 1; // 印刷範囲の最終行（データ表の最後）
 
-    // ---------------- 印刷設定: A4横・1ページ幅に収める・印刷範囲はA1〜H最終行 ----------------
+    // ---------------- 印刷設定: A4横・1ページ幅に収める・印刷範囲はA1〜K最終行 ----------------
     ws.pageSetup = {
       paperSize: 9,              // A4
       orientation: "landscape",  // 横
@@ -706,7 +972,7 @@ async function generate() {
       fitToWidth: 1,
       fitToHeight: 0,            // 縦は自動（複数ページ可）
       horizontalCentered: true,
-      printArea: `A1:I${bizRow}`,
+      printArea: `A1:I${lastRow}`,
       printTitlesRow: `${headerRow}:${headerRow}`,  // 2ページ目以降もヘッダー行を繰り返す
       margins: { left: 0.4, right: 0.4, top: 0.5, bottom: 0.6, header: 0.3, footer: 0.3 },
     };
