@@ -25,6 +25,8 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.properties import PageSetupProperties
+from openpyxl.formatting.rule import FormulaRule
+from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.page import PageMargins
 
 MAKER_CODES_CSV = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "maker_codes.csv")
@@ -466,11 +468,13 @@ def rate_text(n_ok, n_ng):
 
 
 STATUS_STYLE = {
-    "採用": ("○ 採用", "DDEBF7", "1F4E79"),
-    "不採用": ("× 不採用", "FCE4E4", "9C0006"),
+    # 採用＝赤系、不採用＝青系（2026/12/8変更）。注文有無の緑とは別の色
+    "採用": ("○ 採用", "FCE4E4", "9C0006"),
+    "不採用": ("× 不採用", "DDEBF7", "1F4E79"),
     "検討中": ("△ 検討中", "FFF2CC", "7F6000"),
     "未回収": ("－ 未回収", None, "999999"),
 }
+EVAL_CHOICES = "○ 採用,× 不採用,△ 検討中,－ 未回収,要確認"
 ORANGE_FILL = PatternFill("solid", start_color="FFD9B3", end_color="FFD9B3")
 
 
@@ -689,13 +693,24 @@ def main():
 
     sum_row(sr, {1: "商品名", 4: "提供数", 5: "結果の内訳", 6: "採用率（採用÷採用+不採用）", 7: "注文社数"}, header=True)
     ws.row_dimensions[sr].height = 32
+    sum_header_row = sr
+    for col_, lab_ in zip(range(12, 17), ("採用", "不採用", "検討中", "未回収", "要確認")):  # L〜P（非表示の集計用）
+        ws.cell(row=sr, column=col_, value=lab_)
     sr += 1
+    sum_rows = []  # (行, 商品名)。評価（G列）を書き換えても自動で再計算されるよう、あとで数式にする
     for name, st in sorted(prod_stats.items(), key=lambda kv: (-kv[1]["提供"], kv[0])):
         parts_ = [f"{k}{st[k]}" for k in ("採用", "不採用", "検討中", "未回収", "要確認") if st[k]]
         sum_row(sr, {1: name, 4: st["提供"], 5: "／".join(parts_) or "—",
                      6: rate_text(st["採用"], st["不採用"]), 7: st["注文"]})
+        sum_rows.append((sr, name))
         sr += 1
-    note = ws.cell(row=sr, column=1, value="※採用率は「採用」と「不採用」だけで計算（検討中・未回収は含めない）。5件未満は参考値。")
+    total_row = sr
+    sum_row(total_row, {1: "全体（全商品の合計）", 4: sum(v["提供"] for v in prod_stats.values()), 7: sum(v["注文"] for v in prod_stats.values())})
+    for col_ in range(1, 8):
+        ws.cell(row=total_row, column=col_).font = Font(name=FONT_NAME, size=11, bold=True)
+        ws.cell(row=total_row, column=col_).fill = PatternFill("solid", start_color="F2F2F2", end_color="F2F2F2")
+    sr += 1
+    note = ws.cell(row=sr, column=1, value="※採用率は「採用」と「不採用」だけで計算（検討中・未回収は含めない）。5件未満は参考値。評価（G列）を直すと、この表の数字も自動で変わります。")
     note.font = Font(name=FONT_NAME, size=9, color="666666")
     note.alignment = Alignment(vertical="center", wrap_text=False)
 
@@ -757,6 +772,9 @@ def main():
         c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         c.border = BORDER_ALL
 
+    ws.cell(row=header_row, column=10, value="集計用商品名")  # J・K＝非表示の集計用
+    ws.cell(row=header_row, column=11, value="集計対象(1=数える)")
+    data_rows = []  # (行, 集計用商品名, 数えるか)
     row_ptr = header_row + 1
     for company, date_val, g in groups:
         products = list(g[o_product])
@@ -813,6 +831,9 @@ def main():
             elif fill_hex:
                 gcell.fill = PatternFill("solid", start_color=fill_hex, end_color=fill_hex)
 
+            idx_ = g.index[offset]
+            pair_ = df.at[idx_, "_pair"]
+            data_rows.append((r, strip_maker_code(pair_[1]), 1 if pair_latest[pair_][1] == idx_ else 0))
             # 注文有無は商品ごと（サンプルと同じ商品が同じ会社から注文されたか）
             has_order = (company, str(product).strip()) in converted_pairs
             hcell = ws.cell(row=r, column=8, value="✅ 注文あり" if has_order else "－ なし")
@@ -845,6 +866,56 @@ def main():
         ws.column_dimensions[col_letter].width = width
 
     r = row_ptr - 1  # 印刷範囲の最終行（データ表の最後）
+
+    # ---------------- 集計の数式化（評価を手で直すと、商品別サマリー・全体の採用率も自動で変わる） ----------------
+    first_d, last_d = header_row + 1, r
+    for rr, nm_, flag_ in data_rows:
+        ws.cell(row=rr, column=10, value=nm_)
+        ws.cell(row=rr, column=11, value=flag_)
+    J_, K_, G_ = (f"${c}${first_d}:${c}${last_d}" for c in "JKG")
+
+    def count_f(row_idx, mark):
+        if mark is None:  # 要確認（または空欄）
+            cond = f'(({G_}="要確認")+({G_}=""))'
+        else:
+            cond = f'(LEFT({G_},1)="{mark}")'
+        return f"=SUMPRODUCT(({J_}=$A{row_idx})*({K_}=1)*{cond})"
+
+    for row_idx, _nm in sum_rows:
+        for col_, mark in zip(range(12, 17), ("○", "×", "△", "－", None)):
+            ws.cell(row=row_idx, column=col_, value=count_f(row_idx, mark))
+    first_s, last_s = sum_rows[0][0], sum_rows[-1][0]
+    for col_ in range(12, 17):
+        cl = get_column_letter(col_)
+        ws.cell(row=total_row, column=col_, value=f"=SUM({cl}{first_s}:{cl}{last_s})")
+    ws.cell(row=total_row, column=4, value=f"=SUM(D{first_s}:D{last_s})")
+    ws.cell(row=total_row, column=7, value=f"=SUM(G{first_s}:G{last_s})")
+    for row_idx in [x[0] for x in sum_rows] + [total_row]:
+        ws.cell(row=row_idx, column=5, value=(
+            f'=MID(IF(L{row_idx}>0,"／採用"&L{row_idx},"")&IF(M{row_idx}>0,"／不採用"&M{row_idx},"")'
+            f'&IF(N{row_idx}>0,"／検討中"&N{row_idx},"")&IF(O{row_idx}>0,"／未回収"&O{row_idx},"")'
+            f'&IF(P{row_idx}>0,"／要確認"&P{row_idx},""),2,200)'))
+        ws.cell(row=row_idx, column=6, value=(
+            f'=IF(L{row_idx}+M{row_idx}=0,"—",TEXT(L{row_idx}/(L{row_idx}+M{row_idx}),"0%")'
+            f'&"（"&L{row_idx}&"/"&(L{row_idx}+M{row_idx})&"）"&IF(L{row_idx}+M{row_idx}<5," 参考値",""))'))
+    for col_ in range(10, 17):  # J〜P は集計用なので非表示（印刷範囲の外）
+        ws.column_dimensions[get_column_letter(col_)].hidden = True
+
+    # 評価（G列）：選択式にし、選んだ値に応じて色が付く（手で直しても色が合う）
+    g_range = f"G{first_d}:G{last_d}"
+    dv = DataValidation(type="list", formula1=f'"{EVAL_CHOICES}"', allow_blank=True, showErrorMessage=False)
+    ws.add_data_validation(dv)
+    dv.add(g_range)
+    for mark_, (_lab, fill_hex, font_hex) in (("○", STATUS_STYLE["採用"]), ("×", STATUS_STYLE["不採用"]),
+                                              ("△", STATUS_STYLE["検討中"]), ("－", STATUS_STYLE["未回収"])):
+        ws.conditional_formatting.add(g_range, FormulaRule(
+            formula=[f'LEFT(G{first_d},1)="{mark_}"'],
+            fill=PatternFill(start_color=fill_hex or "FFFFFF", end_color=fill_hex or "FFFFFF", fill_type="solid"),
+            font=Font(color=font_hex, bold=True)))
+    ws.conditional_formatting.add(g_range, FormulaRule(
+        formula=[f'G{first_d}="要確認"'],
+        fill=PatternFill(start_color="FFD9B3", end_color="FFD9B3", fill_type="solid"),
+        font=Font(color="C00000", bold=True)))
 
     # ---------------- 印刷設定: A4横・1ページ幅に収める・印刷範囲はA1〜K最終行 ----------------
     ws.page_setup.orientation = "landscape"
