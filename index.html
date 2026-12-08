@@ -297,11 +297,13 @@ const FIELD_RE = /^(良かった点|合わなかった点|発注|再提案|状�
 const STATUS_OF_MARK = { "○": "採用", "×": "不採用", "△": "検討中" };
 const MARK_OF_STATUS = { "採用": "○", "不採用": "×", "検討中": "△", "未回収": "" };
 const STATUS_STYLE = {
-  "採用": ["○ 採用", "FFDDEBF7", "FF1F4E79"],
-  "不採用": ["× 不採用", "FFFCE4E4", "FF9C0006"],
+  // 採用＝赤系、不採用＝青系（2026/12/8変更）。注文有無の緑とは別の色
+  "採用": ["○ 採用", "FFFCE4E4", "FF9C0006"],
+  "不採用": ["× 不採用", "FFDDEBF7", "FF1F4E79"],
   "検討中": ["△ 検討中", "FFFFF2CC", "FF7F6000"],
   "未回収": ["－ 未回収", null, "FF999999"],
 };
+const EVAL_CHOICES = "○ 採用,× 不採用,△ 検討中,－ 未回収,要確認";
 const ORANGE_FILL = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFFD9B3" } };
 
 // メーカーに見せない情報（日程調整の通知・メールアドレス・電話番号）を除く
@@ -850,14 +852,28 @@ async function generate() {
     };
     writeSumRow(sr, { 1: "商品名", 4: "提供数", 5: "結果の内訳", 6: "採用率（採用÷採用+不採用）", 7: "注文社数" }, true);
     ws.getRow(sr).height = 32;
+    const sumHeaderRow = sr;
+    ["採用", "不採用", "検討中", "未回収", "要確認"].forEach((lab, i) => { ws.getCell(sumHeaderRow, 12 + i).value = lab; }); // L〜P（非表示の集計用）
     sr += 1;
+    const sumRows = []; // 評価（G列）を書き換えても自動で再計算されるよう、あとで数式にする
     const sortedProds = Array.from(prodStats.entries()).sort((x, y) => (y[1].提供 - x[1].提供) || (x[0] < y[0] ? -1 : (x[0] > y[0] ? 1 : 0)));
     for (const [name, st] of sortedProds) {
       const parts = ["採用", "不採用", "検討中", "未回収", "要確認"].filter(k => st[k]).map(k => `${k}${st[k]}`);
       writeSumRow(sr, { 1: name, 4: st.提供, 5: parts.join("／") || "—", 6: rateText(st.採用, st.不採用), 7: st.注文 }, false);
+      sumRows.push({ row: sr, st });
       sr += 1;
     }
-    setCell(ws, sr, 1, "※採用率は「採用」と「不採用」だけで計算（検討中・未回収は含めない）。5件未満は参考値。",
+    const totalRow = sr;
+    const totSt = { 提供: 0, 採用: 0, 不採用: 0, 検討中: 0, 未回収: 0, 要確認: 0, 注文: 0 };
+    sortedProds.forEach(([, st]) => { for (const k of Object.keys(totSt)) totSt[k] += st[k]; });
+    writeSumRow(totalRow, { 1: "全体（全商品の合計）", 4: totSt.提供, 7: totSt.注文 }, false);
+    for (let col = 1; col <= 7; col++) {
+      const c = ws.getCell(totalRow, col);
+      c.font = Object.assign({}, c.font, { bold: true });
+      c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF2F2F2" } };
+    }
+    sr += 1;
+    setCell(ws, sr, 1, "※採用率は「採用」と「不採用」だけで計算（検討中・未回収は含めない）。5件未満は参考値。評価（G列）を直すと、この表の数字も自動で変わります。",
             { font: { size: 9, color: { argb: "FF666666" } }, border: false, alignment: { wrapText: false } });
 
     // 業態別（提供社数・注文社数）: 商品別サマリーの右側（I〜K列）に円グラフで置く。
@@ -897,6 +913,9 @@ async function generate() {
       setCell(ws, headerRow, i + 1, h, { font: { bold: true }, fill: GREY_FILL, alignment: { horizontal: "center", wrapText: true } });
     });
 
+    ws.getCell(headerRow, 10).value = "集計用商品名"; // J・K＝非表示の集計用
+    ws.getCell(headerRow, 11).value = "集計対象(1=数える)";
+    const dataRows = []; // {r, name, flag}
     let rowPtr = headerRow + 1;
     for (const g of groups) {
       const products = g.rows.map(r => r[o_product]);
@@ -935,6 +954,8 @@ async function generate() {
           font: { bold: true, color: { argb: fontArgb } }, alignment: { horizontal: "center", vertical: "middle", wrapText: true },
           fill: e.unknown ? ORANGE_FILL : (fillArgb ? { type: "pattern", pattern: "solid", fgColor: { argb: fillArgb } } : undefined),
         });
+        const pr_ = g.rows[offset].__pair;
+        dataRows.push({ r, name: stripMakerCode(pr_.split("\u0001")[1] || ""), flag: pairLatest.get(pr_).r === g.rows[offset] ? 1 : 0 });
         // 注文有無は商品ごと（サンプル納品後に同じ商品が同じ会社から通常注文されたか）
         const hasOrder = convertedPairs.has(pairKey(g.company, p || ""));
         const hopts = { alignment: { vertical: "middle", wrapText: true } };
@@ -963,6 +984,55 @@ async function generate() {
     });
 
     const lastRow = rowPtr - 1; // 印刷範囲の最終行（データ表の最後）
+
+    // ---------------- 集計の数式化（評価を手で直すと、商品別サマリー・全体の採用率も自動で変わる） ----------------
+    const firstD = headerRow + 1, lastD = lastRow;
+    dataRows.forEach(d => { ws.getCell(d.r, 10).value = d.name; ws.getCell(d.r, 11).value = d.flag; });
+    const rng = c => `$${c}$${firstD}:$${c}$${lastD}`;
+    const countF = (row, mark) => `SUMPRODUCT((${rng("J")}=$A${row})*(${rng("K")}=1)*` +
+      (mark === null ? `((${rng("G")}="要確認")+(${rng("G")}=""))` : `(LEFT(${rng("G")},1)="${mark}")`) + `)`;
+    const COUNT_KEYS = ["採用", "不採用", "検討中", "未回収", "要確認"];
+    const COUNT_MARKS = ["○", "×", "△", "－", null];
+    const setSummaryFormulas = (row, st) => {
+      const L = c => String.fromCharCode(76 + c) + row; // L〜P
+      const parts = COUNT_KEYS.filter(k => st[k]).map(k => `／${k}${st[k]}`).join("");
+      const e = [0, 1, 2, 3, 4].map(i => `IF(${L(i)}>0,"／${COUNT_KEYS[i]}"&${L(i)},"")`).join("&");
+      ws.getCell(row, 5).value = { formula: `MID(${e},2,200)`, result: parts.slice(1) };
+      const den = st.採用 + st.不採用;
+      ws.getCell(row, 6).value = { formula: `IF(${L(0)}+${L(1)}=0,"—",TEXT(${L(0)}/(${L(0)}+${L(1)}),"0%")&"（"&${L(0)}&"/"&(${L(0)}+${L(1)})&"）"&IF(${L(0)}+${L(1)}<5," 参考値",""))`, result: rateText(st.採用, st.不採用) };
+    };
+    sumRows.forEach(({ row, st }) => {
+      COUNT_MARKS.forEach((m, i) => { ws.getCell(row, 12 + i).value = { formula: countF(row, m), result: st[COUNT_KEYS[i]] }; });
+      setSummaryFormulas(row, st);
+    });
+    const r1 = sumRows[0].row, r2 = sumRows[sumRows.length - 1].row;
+    COUNT_KEYS.forEach((k, i) => {
+      const cl = String.fromCharCode(76 + i);
+      ws.getCell(totalRow, 12 + i).value = { formula: `SUM(${cl}${r1}:${cl}${r2})`, result: totSt[k] };
+    });
+    ws.getCell(totalRow, 4).value = { formula: `SUM(D${r1}:D${r2})`, result: totSt.提供 };
+    ws.getCell(totalRow, 7).value = { formula: `SUM(G${r1}:G${r2})`, result: totSt.注文 };
+    setSummaryFormulas(totalRow, totSt);
+    for (let c = 10; c <= 16; c++) ws.getColumn(c).hidden = true; // J〜P は集計用なので非表示（印刷範囲の外）
+
+    // 評価（G列）：選択式にし、選んだ値に応じて色が付く（手で直しても色が合う）
+    for (let r = firstD; r <= lastD; r++) {
+      ws.getCell(r, 7).dataValidation = { type: "list", allowBlank: true, showErrorMessage: false, formulae: [`"${EVAL_CHOICES}"`] };
+    }
+    const cfRule = (formula, fillArgb, fontArgb) => ({
+      type: "expression", formulae: [formula],
+      style: { fill: { type: "pattern", pattern: "solid", bgColor: { argb: fillArgb } }, font: { bold: true, color: { argb: fontArgb } } },
+    });
+    ws.addConditionalFormatting({
+      ref: `G${firstD}:G${lastD}`,
+      rules: [
+        cfRule(`LEFT(G${firstD},1)="○"`, STATUS_STYLE["採用"][1], STATUS_STYLE["採用"][2]),
+        cfRule(`LEFT(G${firstD},1)="×"`, STATUS_STYLE["不採用"][1], STATUS_STYLE["不採用"][2]),
+        cfRule(`LEFT(G${firstD},1)="△"`, STATUS_STYLE["検討中"][1], STATUS_STYLE["検討中"][2]),
+        cfRule(`LEFT(G${firstD},1)="－"`, "FFFFFFFF", STATUS_STYLE["未回収"][2]),
+        cfRule(`G${firstD}="要確認"`, "FFFFD9B3", "FFC00000"),
+      ],
+    });
 
     // ---------------- 印刷設定: A4横・1ページ幅に収める・印刷範囲はA1〜K最終行 ----------------
     ws.pageSetup = {
